@@ -16,7 +16,7 @@ from app.config import settings
 router = APIRouter()
 
 # Stores one pending expense per chat
-PENDING_EXPENSES: Dict[int, ExpenseModel] = {}
+PENDING_EXPENSES: Dict[int, list[ExpenseModel]] = {}
 
 
 @router.post("/webhook/telegram")
@@ -37,14 +37,19 @@ async def telegram_webhook(request: Request):
         data = callback.get("data")
 
         if data == "CONFIRM_EXPENSE" and chat_id in PENDING_EXPENSES:
-            expense = PENDING_EXPENSES.pop(chat_id)
+            expenses = PENDING_EXPENSES.pop(chat_id)
+
+            summary = "\n".join(
+                f"- {e.description}: {e.amount} ({e.category})"
+                for e in expenses
+            )
+
             reply_text = (
-                "💾 Expense confirmed.\n\n"
-                f"Amount: {expense.amount}\n"
-                f"Category: {expense.category}\n"
-                f"Description: {expense.description}\n\n"
+                "💾 Expenses confirmed:\n\n"
+                f"{summary}\n\n"
                 "Saving coming next."
             )
+
 
         elif data == "CANCEL_EXPENSE" and chat_id in PENDING_EXPENSES:
             PENDING_EXPENSES.pop(chat_id)
@@ -98,58 +103,61 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
 
     # =========================
-    # Parse expense using Gemini
+    # Parse expense(s) using Gemini (Step 2)
     # =========================
-    parsed = await parse_expense(text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
 
-    # Guard: Gemini must return "raw"
-    if not isinstance(parsed, dict) or "raw" not in parsed:
+    added = 0
+    last_expense = None
+
+    for line in lines:
+        parsed = await parse_expense(line)
+
+        # Guard: Gemini must return "raw"
+        if not isinstance(parsed, dict) or "raw" not in parsed:
+            continue
+
+        try:
+            expense_data = json.loads(parsed["raw"])
+
+            # Guardrail: must be dict
+            if not isinstance(expense_data, dict):
+                continue
+
+            expense = ExpenseModel(**expense_data)
+
+            if chat_id not in PENDING_EXPENSES:
+                PENDING_EXPENSES[chat_id] = []
+
+            PENDING_EXPENSES[chat_id].append(expense)
+            added += 1
+            last_expense = expense
+
+        except (json.JSONDecodeError, ValidationError, ValueError):
+            continue
+
+    # =========================
+    # Build response
+    # =========================
+    if added == 0:
         reply_text = (
-            "❌ I couldn’t understand this expense.\n\n"
+            "❌ I couldn’t understand any expenses.\n\n"
             "Please send something like:\n"
             "• Lunch 250\n"
             "• Uber 180\n"
             "• Coffee 120"
         )
     else:
-        try:
-            expense_data = json.loads(parsed["raw"])
+        count = len(PENDING_EXPENSES[chat_id])
 
-            # Guardrail: must be dict
-            if not isinstance(expense_data, dict):
-                raise ValueError("Invalid JSON structure")
-
-            expense = ExpenseModel(**expense_data)
-            PENDING_EXPENSES[chat_id] = expense
-
-            reply_text = (
-                "✅ Parsed successfully:\n\n"
-                f"Amount: {expense.amount}\n"
-                f"Category: {expense.category}\n"
-                f"Description: {expense.description}\n\n"
-                "Reply YES to save or NO to cancel."
-            )
-
-        except (json.JSONDecodeError, ValidationError, ValueError):
-            reply_text = (
-                "❌ I couldn’t understand this expense.\n\n"
-                "Please send something like:\n"
-                "• Lunch 250\n"
-                "• Uber 180\n"
-                "• Coffee 120\n\n"
-                "Amount must be greater than 0."
-            )
-
-
-        except (json.JSONDecodeError, ValidationError, ValueError):
-            reply_text = (
-                "❌ I couldn’t understand this expense.\n\n"
-                "Please send something like:\n"
-                "• Lunch 250\n"
-                "• Uber 180\n"
-                "• Coffee 120\n\n"
-                "Amount must be greater than 0."
-            )
+        reply_text = (
+            f"✅ {added} expense(s) added ({count} pending).\n\n"
+            f"Latest:\n"
+            f"Amount: {last_expense.amount}\n"
+            f"Category: {last_expense.category}\n"
+            f"Description: {last_expense.description}\n\n"
+            "Confirm to save all, or cancel."
+        )
 
     # =========================
     # Send response with buttons
