@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Request, HTTPException
 from typing import Dict
-
 import json
 import httpx
 import uuid
@@ -12,16 +11,35 @@ from app.services.gemini import parse_expense
 from app.models.expense import ExpenseModel
 from app.config import settings
 
-
 router = APIRouter()
 
-# Stores one pending expense per chat
-PENDING_EXPENSES: Dict[int, list[ExpenseModel]] = {}
+# =========================
+# Session Store
+# =========================
+ACTIVE_SESSIONS: Dict[int, dict] = {}
+SESSION_TIMEOUT = 10 * 60  # 10 minutes
 
 
+# =========================
+# Helpers
+# =========================
+async def send_message(chat_id: int, text: str, reply_markup: dict | None = None):
+    async with httpx.AsyncClient() as client:
+        payload = {"chat_id": chat_id, "text": text}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+
+        await client.post(
+            f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
+            json=payload
+        )
+
+
+# =========================
+# Webhook
+# =========================
 @router.post("/webhook/telegram")
 async def telegram_webhook(request: Request):
-    # Verify Telegram secret
     secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
     if secret != settings.TELEGRAM_WEBHOOK_SECRET:
         raise HTTPException(status_code=403, detail="Invalid Telegram secret")
@@ -29,48 +47,51 @@ async def telegram_webhook(request: Request):
     update = await request.json()
 
     # =========================
-    # Handle inline buttons
+    # Handle callbacks
     # =========================
     callback = update.get("callback_query")
     if callback:
         chat_id = callback["message"]["chat"]["id"]
         data = callback.get("data")
 
-        if data == "CONFIRM_EXPENSE" and chat_id in PENDING_EXPENSES:
-            expenses = PENDING_EXPENSES.pop(chat_id)
+        # Acknowledge callback
+        async with httpx.AsyncClient() as client:
+            await client.post(
+                f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+                json={"callback_query_id": callback["id"]}
+            )
+
+        session = ACTIVE_SESSIONS.get(chat_id)
+        if not session:
+            await send_message(chat_id, "⚠️ This session has expired.")
+            return {"ok": True}
+
+        action, session_id = data.split(":")
+        if session_id != session["session_id"]:
+            return {"ok": True}
+
+        if action == "CONFIRM":
+            expenses = session["expenses"]
+            ACTIVE_SESSIONS.pop(chat_id)
 
             summary = "\n".join(
-                f"- {e.description}: {e.amount} ({e.category})"
+                f"- {e.description} — {e.amount} ({e.category})"
                 for e in expenses
             )
 
-            reply_text = (
-                "💾 Expenses confirmed:\n\n"
-                f"{summary}\n\n"
-                "Saving coming next."
+            await send_message(
+                chat_id,
+                "💾 Expenses confirmed:\n\n" + summary + "\n\nSaving comes next."
             )
 
-
-        elif data == "CANCEL_EXPENSE" and chat_id in PENDING_EXPENSES:
-            PENDING_EXPENSES.pop(chat_id)
-            reply_text = "❌ Expense cancelled."
-
-        else:
-            reply_text = "⚠️ No pending expense found."
-
-        async with httpx.AsyncClient() as client:
-            await client.post(
-                f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": chat_id,
-                    "text": reply_text
-                }
-            )
+        elif action == "CANCEL":
+            ACTIVE_SESSIONS.pop(chat_id)
+            await send_message(chat_id, "❌ All pending expenses cancelled.")
 
         return {"ok": True}
 
     # =========================
-    # Handle normal messages
+    # Handle messages
     # =========================
     message = update.get("message")
     if not message:
@@ -78,111 +99,118 @@ async def telegram_webhook(request: Request):
 
     text = message.get("text")
     chat = message.get("chat")
-
     if not text or not chat:
         return {"ok": True}
 
-    chat_id = chat.get("id")
+    chat_id = chat["id"]
 
     # =========================
-    # /start command
+    # /start
     # =========================
     if text.startswith("/start"):
-        async with httpx.AsyncClient() as client:
-            await client.post(
-                f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": chat_id,
-                    "text": (
-                        "👋 Welcome! Send me an expense like:\n\n"
-                        "Coffee 120\n"
-                        "Lunch 350"
-                    )
-                }
-            )
+        await send_message(
+            chat_id,
+            "👋 Welcome!\n\n"
+            "Send expenses like:\n"
+            "Coffee 120\n"
+            "Lunch 250\n"
+            "Uber 180\n\n"
+            "You can send multiple lines or multiple messages."
+        )
         return {"ok": True}
 
     # =========================
-    # Parse expense(s) using Gemini (Step 2)
+    # Prepare session (do NOT mutate yet)
+    # =========================
+    now = time.time()
+    session = ACTIVE_SESSIONS.get(chat_id)
+
+    if not session or (now - session["last_update"] > SESSION_TIMEOUT):
+        session = {
+            "session_id": uuid.uuid4().hex,
+            "expenses": [],
+            "created_at": now,
+            "last_update": now,
+        }
+        ACTIVE_SESSIONS[chat_id] = session
+
+    # =========================
+    # Parse expenses (batch)
     # =========================
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-
-    added = 0
-    last_expense = None
+    new_expenses: list[ExpenseModel] = []
 
     for line in lines:
         parsed = await parse_expense(line)
-
-        # Guard: Gemini must return "raw"
         if not isinstance(parsed, dict) or "raw" not in parsed:
             continue
 
         try:
-            expense_data = json.loads(parsed["raw"])
-
-            # Guardrail: must be dict
-            if not isinstance(expense_data, dict):
+            data = json.loads(parsed["raw"])
+            if not isinstance(data, dict):
                 continue
 
-            expense = ExpenseModel(**expense_data)
+            expense = ExpenseModel(**data)
 
-            if chat_id not in PENDING_EXPENSES:
-                PENDING_EXPENSES[chat_id] = []
+            if expense.amount <= 0:
+                continue
+            if expense.description.lower() in {"string", "text", "unknown"}:
+                continue
 
-            PENDING_EXPENSES[chat_id].append(expense)
-            added += 1
-            last_expense = expense
+            new_expenses.append(expense)
 
         except (json.JSONDecodeError, ValidationError, ValueError):
             continue
 
     # =========================
-    # Build response
+    # If nothing parsed → DO NOT touch session
     # =========================
-    if added == 0:
-        reply_text = (
+    if not new_expenses:
+        await send_message(
+            chat_id,
             "❌ I couldn’t understand any expenses.\n\n"
-            "Please send something like:\n"
-            "• Lunch 250\n"
-            "• Uber 180\n"
-            "• Coffee 120"
+            "Try:\n"
+            "Coffee 120\n"
+            "Lunch 250\n"
+            "Uber 180"
         )
-    else:
-        count = len(PENDING_EXPENSES[chat_id])
-
-        reply_text = (
-            f"✅ {added} expense(s) added ({count} pending).\n\n"
-            f"Latest:\n"
-            f"Amount: {last_expense.amount}\n"
-            f"Category: {last_expense.category}\n"
-            f"Description: {last_expense.description}\n\n"
-            "Confirm to save all, or cancel."
-        )
+        return {"ok": True}
 
     # =========================
-    # Send response with buttons
+    # Commit parsed expenses
     # =========================
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": reply_text,
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "✅ Confirm",
-                                "callback_data": "CONFIRM_EXPENSE"
-                            },
-                            {
-                                "text": "❌ Cancel",
-                                "callback_data": "CANCEL_EXPENSE"
-                            }
-                        ]
-                    ]
-                }
-            }
-        )
+    session["expenses"].extend(new_expenses)
+    session["last_update"] = now
+
+    summary = "\n".join(
+        f"{i+1}. {e.description} — {e.amount} ({e.category})"
+        for i, e in enumerate(session["expenses"])
+    )
+
+    reply_text = (
+        f"✅ {len(new_expenses)} expense(s) added ({len(session['expenses'])} pending).\n\n"
+        "Pending expenses:\n"
+        f"{summary}\n\n"
+        "Confirm to save all, or cancel."
+    )
+
+    await send_message(
+        chat_id,
+        reply_text,
+        reply_markup={
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "✅ Confirm",
+                        "callback_data": f"CONFIRM:{session['session_id']}",
+                    },
+                    {
+                        "text": "❌ Cancel",
+                        "callback_data": f"CANCEL:{session['session_id']}",
+                    },
+                ]
+            ]
+        },
+    )
 
     return {"ok": True}
